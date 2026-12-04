@@ -47,6 +47,11 @@ from urllib.parse import quote
 import numpy as np
 import requests
 import streamlit as st
+try:  # ao abrir um projeto salvo, os campos recebem os valores guardados sem aviso na tela
+    from streamlit import config as _st_config
+    _st_config.set_option("global.disableWidgetStateDuplicationWarning", True)
+except Exception:
+    pass
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 def _instalar(pacote):
@@ -2428,6 +2433,11 @@ def tela_login():
                 "6. Volte para esta aba e **cole no campo acima**."
             )
         st.caption("📱 No celular: depois de copiar, toque e segure no campo e escolha **Colar**.")
+        st.info("**😴 Agente em modo de repouso**\n\n"
+                "Se o módulo ficar sem uso por um tempo, aparecerá:\n\n"
+                "*\"Zzzz — This app has gone to sleep due to inactivity. Would you like to wake "
+                "it back up?\"*\n\n"
+                "Clique em **Yes, get this app back up!** e aguarde alguns segundos.")
         if entrar:
             chave = limpar_chave(chave)
             if not nome.strip() or not chave:
@@ -2776,6 +2786,188 @@ def completar_roteiro(cenas, n, produto, descricao, publico, tom, cta, contato, 
     return cenas
 
 
+# ---------------- 💾 salvar / 📂 abrir projeto (para editar o vídeo depois) ----------------
+class ArquivoProjeto(io.BytesIO):
+    """Arquivo que veio de um projeto salvo — funciona como um arquivo enviado na hora."""
+
+    def __init__(self, nome, dados):
+        super().__init__(dados)
+        self.name = nome
+
+
+CAMPOS_PROJETO = ["prod", "desc", "pub", "cta", "contato", "tom", "modelo", "tema", "fonte",
+                  "ncenas", "dur", "musica", "narr", "voz", "vel", "leg", "anim", "trans", "sfx",
+                  "selo", "selo_preco", "selo_desc", "selo_txt", "cont", "whats",
+                  "fin_on", "fin_narr", "cta_final", "mus_final", "fin_dur", "fin_fundo", "fin_nitida"]
+COLUNAS_CENA = ["foto", "texto_tela", "narracao", "musica", "segundos", "animacao", "transicao",
+                "imagem", "busca_video"]
+
+
+def _ss(p, nome):
+    """Nome do estado de cada aba: 'cenas' no vídeo grátis, 'v_cenas' na voz profissional."""
+    return nome if p == "g" else f"v_{nome}"
+
+
+def _arq_para_json(arquivo, nome=None):
+    dados = arquivo.getvalue() if hasattr(arquivo, "getvalue") else arquivo
+    nome = nome or getattr(arquivo, "name", "arquivo")
+    if len(dados) > 1_500_000 and nome.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+        try:  # foto muito grande: diminui para o projeto não ficar pesado
+            im = Image.open(io.BytesIO(dados)).convert("RGB")
+            im.thumbnail((1920, 1920))
+            b = io.BytesIO()
+            im.save(b, "JPEG", quality=88)
+            dados, nome = b.getvalue(), os.path.splitext(nome)[0] + ".jpg"
+        except Exception:
+            pass
+    return {"nome": nome, "dados": base64.b64encode(dados).decode()}
+
+
+def _arq_de_json(a):
+    return a["nome"], base64.b64decode(a["dados"])
+
+
+def arquivos_projeto(p, tipo):
+    """Fotos que vieram de um projeto aberto (entram antes das enviadas agora)."""
+    return [ArquivoProjeto(n, d) for n, d in st.session_state.get(f"{p}_proj_{tipo}", [])]
+
+
+def logo_projeto(p):
+    lg = st.session_state.get(f"{p}_proj_logo")
+    return ArquivoProjeto(*lg) if lg else None
+
+
+def _rotulo_pc(k, nome):
+    return f"💻 {k + 1}. {os.path.splitext(nome or 'foto')[0][:28]}"
+
+
+def montar_projeto(p, cenas_finais, fotos_up, fotos_pc, logo_up):
+    """Junta tudo do anúncio num arquivo .json que a pessoa guarda e abre depois."""
+    r = st.session_state.rodada
+    ss = st.session_state
+    campos = {}
+    for c in CAMPOS_PROJETO:
+        v = ss.get(f"{p}_{c}_{r}")
+        if isinstance(v, (str, int, float, bool)) or v is None:
+            campos[c] = v
+    cenas = []
+    for c in cenas_finais:
+        linha = {k: c.get(k) for k in COLUNAS_CENA}
+        if isinstance(linha.get("segundos"), float) and not math.isfinite(linha["segundos"]):
+            linha["segundos"] = None
+        enviados = ([c["_foto_arquivo"]] if c.get("_foto_arquivo") else []) + \
+            [x for x in c.get("_fotos_extra") or [] if hasattr(x, "getvalue")]
+        linha["fotos_enviadas"] = [_arq_para_json(x) for x in enviados]
+        linha["fotos_somadas"] = [x for x in c.get("_fotos_extra") or [] if isinstance(x, str)]
+        if c.get("_musica_arquivo"):
+            linha["musica_enviada"] = _arq_para_json(c["_musica_arquivo"])
+        cenas.append(linha)
+    fin_up = ss.get(f"{p}_fin_up_{r}")
+    audio = ss.get(_ss(p, "audio_proprio"))
+    proj = {
+        "app": "studio_de_criacao_de_videos", "versao": 1, "aba": p,
+        "salvo_em": time.strftime("%d/%m/%Y %H:%M"), "campos": campos, "cenas": cenas,
+        "cta_gerado": ss.get(_ss(p, "cta_gerado"), ""),
+        "fotos_banco": [list(x) for x in ss.get(_ss(p, "fotos_banco"), [])],
+        "fotos_principais": [_arq_para_json(f) for f in (fotos_up or [])],
+        "fotos_tabela": [_arq_para_json(f) for f in (fotos_pc or [])],
+        "foto_final": _arq_para_json(fin_up) if fin_up else None,
+        "logo": _arq_para_json(logo_up) if logo_up else None,
+        "audio_proprio": base64.b64encode(audio).decode() if audio else None,
+    }
+    return json.dumps(proj, ensure_ascii=False).encode("utf-8")
+
+
+def abrir_projeto(p):
+    """Lê o arquivo do projeto e devolve a tela exatamente como estava (roda antes da tela)."""
+    ss = st.session_state
+    arq = ss.get(f"{p}_proj_up")
+    if not arq:
+        return
+    try:
+        proj = json.loads(arq.getvalue().decode("utf-8"))
+        if proj.get("app") != "studio_de_criacao_de_videos":
+            raise ValueError("este arquivo não é um projeto do Studio")
+    except Exception as e:
+        ss[f"{p}_proj_erro"] = f"Não consegui abrir o projeto: {e}"
+        return
+    r = ss.rodada
+    for k in list(ss.keys()):  # limpa a tela atual desta aba
+        if k.startswith(f"{p}_") and k.endswith(f"_{r}"):
+            try:
+                del ss[k]
+            except Exception:
+                pass
+    # fotos: as da tabela primeiro (mantém os nomes que a tabela usa), depois as de cada cena
+    pool = [_arq_de_json(a) for a in proj.get("fotos_tabela") or []]
+    cenas = []
+    for k, linha in enumerate(proj.get("cenas") or []):
+        c = {col: linha.get(col) for col in COLUNAS_CENA}
+        rotulos = []
+        for a in linha.get("fotos_enviadas") or []:
+            nome, dados = _arq_de_json(a)
+            pool.append((nome, dados))
+            rotulos.append(_rotulo_pc(len(pool) - 1, nome))
+        if rotulos:
+            c["foto"] = rotulos[0]
+        extras = rotulos[1:] + list(linha.get("fotos_somadas") or [])
+        if extras:
+            ss[f"{p}_extra_{k}_{r}"] = extras
+        if linha.get("musica_enviada"):
+            nome, dados = _arq_de_json(linha["musica_enviada"])
+            c["musica"] = guardar_musica(os.path.splitext(nome)[0], dados, "📂 projeto")
+        cenas.append(normalizar_cena(c))
+    campos = dict(proj.get("campos") or {})
+    if proj.get("foto_final"):
+        nome, dados = _arq_de_json(proj["foto_final"])
+        pool.append((nome, dados))
+        campos["fin_fundo"] = _rotulo_pc(len(pool) - 1, nome)
+    ss[f"{p}_proj_pc"] = pool
+    ss[f"{p}_proj_main"] = [_arq_de_json(a) for a in proj.get("fotos_principais") or []]
+    ss[f"{p}_proj_logo"] = _arq_de_json(proj["logo"]) if proj.get("logo") else None
+    for c, v in campos.items():
+        if c in CAMPOS_PROJETO and v is not None:
+            ss[f"{p}_{c}_{r}"] = v
+    ss[_ss(p, "cenas")] = cenas
+    ss[_ss(p, "roteiro_v")] = ss.get(_ss(p, "roteiro_v"), 0) + 1
+    ss[_ss(p, "cta_gerado")] = proj.get("cta_gerado") or ""
+    ss[_ss(p, "fotos_banco")] = [tuple(x) for x in proj.get("fotos_banco") or []]
+    ss[_ss(p, "audio_proprio")] = base64.b64decode(proj["audio_proprio"]) if proj.get("audio_proprio") else None
+    ss["aviso_novo"] = (f"📂 Projeto aberto (salvo em {proj.get('salvo_em', '—')})! Edite o que "
+                        "quiser e toque em Criar vídeo.")
+
+
+def painel_abrir_projeto(p):
+    with st.expander("📂 Abrir um projeto salvo (para editar um vídeo que você já fez)"):
+        st.file_uploader("Envie o arquivo do projeto (.json) que você salvou",
+                         type=["json"], key=f"{p}_proj_up")
+        st.button("📂 Abrir projeto", key=f"{p}_proj_abrir", on_click=abrir_projeto, args=(p,),
+                  disabled=not st.session_state.get(f"{p}_proj_up"))
+        st.caption("O projeto traz de volta o roteiro, os textos, as fotos, as músicas, a voz e "
+                   "a cena final. Para guardar um projeto, use 💾 Salvar projeto, perto do botão "
+                   "de criar o vídeo.")
+    if st.session_state.get(f"{p}_proj_erro"):
+        st.error(st.session_state.pop(f"{p}_proj_erro"))
+
+
+def painel_salvar_projeto(p, produto, cenas_finais, fotos_up, fotos_pc, logo_up):
+    s1, s2 = st.columns([1, 2], vertical_alignment="center")
+    if s1.button("💾 Salvar projeto", key=f"{p}_proj_salvar_{st.session_state.rodada}",
+                 help="Guarda tudo deste anúncio num arquivo, para abrir e editar outro dia."):
+        try:
+            st.session_state[f"{p}_proj_bytes"] = montar_projeto(p, cenas_finais, fotos_up, fotos_pc, logo_up)
+        except Exception as e:
+            st.error(f"Não consegui salvar o projeto: {e}")
+    dados = st.session_state.get(f"{p}_proj_bytes")
+    if dados:
+        nome = re.sub(r"[^\w\-]+", "_", produto.strip() or "anuncio")[:40]
+        s2.download_button("⬇️ Baixar arquivo do projeto", dados,
+                           file_name=f"projeto_{nome}_{time.strftime('%d-%m-%Y')}.json",
+                           mime="application/json", key=f"{p}_proj_baixar_{st.session_state.rodada}")
+        st.caption("Guarde este arquivo. Para editar depois, abra-o em 📂 Abrir um projeto salvo, "
+                   "no topo desta aba.")
+
+
 def painel_cena_final(p, cta_padrao, ops_foto, fotos_pc):
     """Controles da cena final (chamada para ação). Devolve (cta, música, configuração)."""
     r = st.session_state.rodada
@@ -2821,6 +3013,8 @@ def aba_gratis():
     t1.subheader("🎁 Criar vídeo grátis")
     t2.button("➕ Novo anúncio", key="novo_gratis_topo", on_click=novo_anuncio, args=("g_",),
               help="Limpa a tela. Os vídeos já criados ficam guardados em Meus vídeos.")
+    PFX = "g"
+    painel_abrir_projeto(PFX)
     mostrar_aviso_novo()
     st.caption("Roteiro por IA, imagens, narração, música e animações — sem gastar nada.")
 
@@ -2856,6 +3050,7 @@ def aba_gratis():
         fotos_up = st.file_uploader("Suas fotos (produto, loja, logo…)",
                                     type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True,
                                     key=f"g_fotos_{st.session_state.rodada}")
+        fotos_up = arquivos_projeto("g", "main") + list(fotos_up or [])
         # cenas sem limite: crescem sozinhas, uma para cada foto inserida
         n_fotos = len(fotos_up or [])
         if fonte_img == FONTE_BANCO:
@@ -2955,6 +3150,7 @@ def aba_gratis():
                                  key=f"g_cont_{r}")
             logo_up = st.file_uploader("🖼️ Logo da empresa (PNG transparente fica melhor)",
                                        type=["png", "jpg", "jpeg", "webp"], key=f"g_logo_{r}")
+            logo_up = logo_up or logo_projeto("g")
             whatsapp = st.text_input("📱 WhatsApp para o QR code do final", key=f"g_whats_{r}",
                                      placeholder="Ex.: (31) 99999-9999")
             if whatsapp and not link_whatsapp(whatsapp):
@@ -3044,6 +3240,7 @@ def aba_gratis():
                 key=f"g_up_tabela_{st.session_state.rodada}",
                 help="As fotos carregadas aqui aparecem na coluna 🖼️ Foto da tabela, com o "
                      "símbolo 💻. Fotos verticais (1080 × 1920) ficam melhores.") or []
+            fotos_pc = arquivos_projeto("g", "pc") + list(fotos_pc)
             if fotos_pc:
                 st.caption(f"✅ {len(fotos_pc)} foto(s) carregada(s). Escolha na coluna 🖼️ Foto "
                            "ou coloque todas nas cenas de uma vez:")
@@ -3217,9 +3414,10 @@ def aba_gratis():
                     st.session_state.roteiro_v += 1
                     st.rerun()
     else:
-        cenas_finais, fotos_pc = [], []
-        ops_foto = opcoes_foto_cena(fotos_up, [])
+        cenas_finais, fotos_pc = [], arquivos_projeto(PFX, "pc")
+        ops_foto = opcoes_foto_cena(fotos_up, fotos_pc)
     cta_final, musica_final, final_cfg = painel_cena_final("g", cta or st.session_state.cta_gerado, ops_foto, fotos_pc)
+    painel_salvar_projeto("g", produto, cenas_finais, fotos_up, fotos_pc, logo_up)
 
     if st.button("🎬 2. Criar vídeo grátis", type="primary", key=f"g_criar_{st.session_state.rodada}"):
         if not produto.strip():
@@ -3422,13 +3620,16 @@ def aba_voz_pro():
     t1.subheader("🎙️ Vídeo com voz profissional")
     t2.button("➕ Novo anúncio", key="v_novo_topo", on_click=novo_anuncio, args=("v_",),
               help="Limpa a tela. Os vídeos já criados ficam guardados em Meus vídeos.")
-    mostrar_aviso_novo()
+    PFX = "v"
     st.caption("A mesma criação do vídeo grátis — cenas, fotos, textos, músicas e animações — "
                "com narração de locutores profissionais de IA. Você paga só a narração: "
                "centavos por vídeo, cobrados na sua conta fal.ai.")
     if not chave_fal():
+        mostrar_aviso_novo()
         conectar_fal("v")
         return
+    painel_abrir_projeto(PFX)
+    mostrar_aviso_novo()
 
     c1, c2 = st.columns(2)
     with c1:
@@ -3462,6 +3663,7 @@ def aba_voz_pro():
         fotos_up = st.file_uploader("Suas fotos (produto, loja, logo…)",
                                     type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True,
                                     key=f"v_fotos_{st.session_state.rodada}")
+        fotos_up = arquivos_projeto("v", "main") + list(fotos_up or [])
         # cenas sem limite: crescem sozinhas, uma para cada foto inserida
         n_fotos = len(fotos_up or [])
         if fonte_img == FONTE_BANCO:
@@ -3561,6 +3763,7 @@ def aba_voz_pro():
                                  key=f"v_cont_{r}")
             logo_up = st.file_uploader("🖼️ Logo da empresa (PNG transparente fica melhor)",
                                        type=["png", "jpg", "jpeg", "webp"], key=f"v_logo_{r}")
+            logo_up = logo_up or logo_projeto("v")
             whatsapp = st.text_input("📱 WhatsApp para o QR code do final", key=f"v_whats_{r}",
                                      placeholder="Ex.: (31) 99999-9999")
             if whatsapp and not link_whatsapp(whatsapp):
@@ -3650,6 +3853,7 @@ def aba_voz_pro():
                 key=f"v_up_tabela_{st.session_state.rodada}",
                 help="As fotos carregadas aqui aparecem na coluna 🖼️ Foto da tabela, com o "
                      "símbolo 💻. Fotos verticais (1080 × 1920) ficam melhores.") or []
+            fotos_pc = arquivos_projeto("v", "pc") + list(fotos_pc)
             if fotos_pc:
                 st.caption(f"✅ {len(fotos_pc)} foto(s) carregada(s). Escolha na coluna 🖼️ Foto "
                            "ou coloque todas nas cenas de uma vez:")
@@ -3823,9 +4027,10 @@ def aba_voz_pro():
                     st.session_state.v_roteiro_v += 1
                     st.rerun()
     else:
-        cenas_finais, fotos_pc = [], []
-        ops_foto = opcoes_foto_cena(fotos_up, [])
+        cenas_finais, fotos_pc = [], arquivos_projeto(PFX, "pc")
+        ops_foto = opcoes_foto_cena(fotos_up, fotos_pc)
     cta_final, musica_final, final_cfg = painel_cena_final("v", cta or st.session_state.v_cta_gerado, ops_foto, fotos_pc)
+    painel_salvar_projeto("v", produto, cenas_finais, fotos_up, fotos_pc, logo_up)
 
     if narracao and VOZES_PRO[voz_nome] != "MINHA_VOZ":
         n_car = sum(len(str(c.get("narracao") or "")) for c in cenas_finais) + \
@@ -5275,6 +5480,10 @@ def aba_tutorial():
             "animação do texto e 🔀 transição. A música da chamada final fica logo abaixo. "
             "Use **👀 Ver as fotos de cada cena** para conferir, **↩️ Desfazer minhas edições** "
             "para voltar ao roteiro original e **🧹 Apagar o roteiro** para começar de novo.\n"
+            "   - **💾 Salvar projeto / 📂 Abrir projeto:** antes de sair, toque em **💾 Salvar "
+            "projeto** (perto do botão de criar) e baixe o arquivo. Outro dia, abra esse "
+            "arquivo em **📂 Abrir um projeto salvo**, no topo da aba: a tela volta como estava "
+            "— roteiro, fotos, músicas, voz e cena final — para você editar e criar de novo.\n"
             "   - **🏁 Cena final:** logo abaixo do roteiro você controla o cartão do fim — "
             "ligar ou desligar, texto da chamada, narrar ou não, música, duração e a foto do "
             "fundo (automática, só a cor do tema, uma do banco ou uma que você enviar, nítida "
